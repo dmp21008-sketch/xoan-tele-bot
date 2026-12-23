@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-tiktok_boost_bot.py — v3.2 (bug-fixed from v3.1)
-5 fixes: _safe_answer param, toggle_mode lock, non-blocking join,
-         max_failures cap, state file init + safe backup.
+tiktok_boost_bot.py — v3.3 (memory-optimized)
+- Lazy Chrome: chỉ tạo driver khi có account due
+- Kill Chrome + dọn process mồ côi sau mỗi account
+- Giám sát RAM /proc/meminfo, tự pause khi RAM thấp
+- Telegram layer độc lập, không block event loop
 """
 
 import asyncio
@@ -40,6 +42,7 @@ from selenium.common.exceptions import (
 
 COOLDOWN_MIN = 15
 STATE_FILE = os.environ.get("STATE_FILE", "/tmp/state.json")
+MIN_FREE_RAM_MB = int(os.environ.get("MIN_FREE_RAM_MB", "120"))
 
 
 class Mode(str, Enum):
@@ -104,6 +107,38 @@ def normalize_username(raw: str) -> str:
     return s
 
 
+def get_available_ram_mb() -> Optional[int]:
+    """Đọc MemAvailable từ /proc/meminfo (Linux). None nếu không đọc được."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        return None
+    return None
+
+
+def cleanup_stuck_chrome() -> None:
+    """Diệt chromedriver/chromium mồ côi của đúng user hiện tại.
+    Chỉ gọi khi bot không giữ driver active."""
+    try:
+        uid = str(os.getuid())
+    except Exception:
+        uid = None
+    for pattern in ("chromedriver", "chromium"):
+        cmd = ["pkill", "-9", "-f", pattern]
+        if uid:
+            cmd = ["pkill", "-9", "-u", uid, "-f", pattern]
+        try:
+            subprocess.run(
+                cmd, timeout=5,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
 # ─── STATE ─────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -158,14 +193,12 @@ class StateStore:
             ]
 
     def toggle_mode(self) -> Mode:
-        """Toggle AUTO <-> ONESHOT — an toàn với lock."""
         with self.lock:
             self.mode = Mode.ONESHOT if self.mode == Mode.AUTO else Mode.AUTO
             self._save_locked()
             return self.mode
 
     def resume_account(self, username: str) -> bool:
-        """Reset account PAUSED về trạng thái bình thường."""
         u = normalize_username(username)
         with self.lock:
             for a in self.accounts:
@@ -182,10 +215,6 @@ class StateStore:
 
     def mark_result(self, username: str, result: str,
                     status: str, cooldown_min: int) -> Tuple[str, bool]:
-        """
-        status ∈ {"SUCCESS", "FAILED", "UNKNOWN"}.
-        Returns (new_status, just_paused).
-        """
         now = datetime.now()
         just_paused = False
         new_status = status
@@ -261,7 +290,6 @@ class StateStore:
                     os.fsync(f.fileno())
                 except Exception:
                     pass
-            # chỉ cập nhật .bak khi main hiện tại là JSON hợp lệ
             if os.path.exists(self.path):
                 valid_main = False
                 try:
@@ -326,7 +354,6 @@ STATE = StateStore(STATE_FILE, max_failures=CONFIG.max_failures)
 # ─── STARTUP CHECK ─────────────────────────────────────────────────────────
 
 def _init_state_file():
-    """Kiểm tra STATE_FILE có ghi được không + warn nếu đang dùng /tmp."""
     path = STATE_FILE
     if path.startswith("/tmp/") or path == "/tmp":
         log.warning(
@@ -376,18 +403,38 @@ def create_driver(headless: bool, page_load_timeout: int,
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--lang=en-US")
     options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_argument("--disable-accelerated-2d-canvas")
+    options.add_argument("--disable-accelerated-video-decode")
     options.add_argument("--disable-extensions")
     options.add_argument("--disable-background-networking")
     options.add_argument("--disable-sync")
+    options.add_argument("--disable-translate")
+    options.add_argument("--disable-default-apps")
     options.add_argument("--no-first-run")
     options.add_argument("--mute-audio")
+    options.add_argument("--autoplay-policy=user-gesture-required")
     options.add_argument("--renderer-process-limit=1")
-    options.add_argument("--js-flags=--max-old-space-size=128")
-    options.add_argument("--window-size=1366,900")
+    options.add_argument("--js-flags=--max-old-space-size=64")
+    options.add_argument("--window-size=800,600")
+    options.add_argument(
+        "--disable-features=Translate,BackForwardCache,AcceptCHFrame,"
+        "MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,"
+        "InterestFeedContentSuggestions,WebRtcHideLocalIpsWithMdns"
+    )
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-ipc-flooding-protection")
+
     profile_dir = os.environ.get("CHROME_PROFILE_DIR", "/tmp/chrome-profile")
     options.add_argument(f"--user-data-dir={profile_dir}")
+
     options.add_experimental_option("prefs", {
         "profile.managed_default_content_settings.images": 2,
+        "profile.default_content_setting_values.notifications": 2,
+        "profile.default_content_setting_values.media_stream_mic": 2,
+        "profile.default_content_setting_values.media_stream_camera": 2,
+        "profile.default_content_setting_values.geolocation": 2,
     })
 
     driver = uc.Chrome(
@@ -417,7 +464,7 @@ def _driver_pid(driver) -> Optional[int]:
 
 
 def kill_driver(driver) -> None:
-    """Chỉ kill chromedriver + children của chính PID đó."""
+    """Kill chromedriver + children của chính PID đó."""
     if driver is None:
         return
     pid = _driver_pid(driver)
@@ -877,6 +924,9 @@ class BoostWorker(threading.Thread):
         self._driver = None
         self._consecutive_driver_failures = 0
 
+        self._ram_paused = False
+        self._ram_notified = False
+
         self.running = False
         self.busy = False
         self.current = ""
@@ -886,13 +936,40 @@ class BoostWorker(threading.Thread):
     def resume(self): self._pause.clear()
     def trigger_now(self): self._trigger.set()
 
+    def _check_ram_gate(self):
+        avail = get_available_ram_mb()
+        if avail is None:
+            return
+        low = avail < MIN_FREE_RAM_MB
+        if low and not self._ram_paused:
+            self._ram_paused = True
+            log.warning("RAM thấp (%d MB < %d MB) — tạm dừng nhận tác vụ",
+                        avail, MIN_FREE_RAM_MB)
+            if not self._ram_notified:
+                self._ram_notified = True
+                try:
+                    self.on_notify(
+                        f"⚠️ RAM thấp ({avail} MB còn trống) — tạm dừng nhận tác vụ")
+                except Exception:
+                    pass
+        elif not low and self._ram_paused:
+            self._ram_paused = False
+            self._ram_notified = False
+            log.info("RAM ổn (%d MB trống) — tiếp tục", avail)
+            try:
+                self.on_notify(f"✅ RAM ổn ({avail} MB trống) — tiếp tục nhận tác vụ")
+            except Exception:
+                pass
+
     def run(self):
         self.running = True
         log.info("worker start")
         try:
-            self._ensure_driver()
+            # KHÔNG tạo driver ở đây — lazy init
             while not self._stop_evt.is_set():
-                if self._pause.is_set():
+                self._check_ram_gate()
+
+                if self._pause.is_set() or self._ram_paused:
                     time.sleep(1)
                     continue
 
@@ -919,6 +996,7 @@ class BoostWorker(threading.Thread):
         finally:
             kill_driver(self._driver)
             self._driver = None
+            cleanup_stuck_chrome()
             self.running = False
             log.info("worker dừng")
 
@@ -929,6 +1007,8 @@ class BoostWorker(threading.Thread):
             log.warning("driver chết — recreate")
             kill_driver(self._driver)
             self._driver = None
+        # dọn tiến trình mồ côi trước khi tạo mới
+        cleanup_stuck_chrome()
         for attempt in range(1, 3):
             try:
                 self._driver = create_driver(
@@ -948,87 +1028,101 @@ class BoostWorker(threading.Thread):
         self.busy = True
         results = []
         try:
-            self._ensure_driver()
-        except Exception as exc:
-            self.busy = False
-            self.on_result([f"worker: FAIL - {exc}"], manual)
-            return
-
-        for acc in accounts:
-            if self._stop_evt.is_set():
-                break
-            while self._pause.is_set() and not self._stop_evt.is_set():
-                time.sleep(1)
-            if self._stop_evt.is_set():
-                break
-
-            if acc.status == "PAUSED":
-                if manual:
-                    results.append(f"{acc.username}: ⏸ PAUSED — /resume @user để mở")
-                continue
-
-            now = datetime.now()
-            if acc.next_available and now < acc.next_available:
-                if manual:
-                    results.append(
-                        f"{acc.username}: ⏳ còn {fmt_td(acc.next_available - now)}")
-                continue
-
-            self.current = acc.username
-            statuses = []
-            per_site = []
-            for site in self.config.sites:
+            for acc in accounts:
                 if self._stop_evt.is_set():
-                    statuses.append((site["name"], "FAILED", "stop"))
                     break
-                st, msg = run_account_flow(self._driver, site["url"], acc.username)
-                statuses.append((site["name"], st, msg))
-                per_site.append(f"{site['name']}: {st} - {msg}")
-            self.current = ""
+                while self._pause.is_set() and not self._stop_evt.is_set():
+                    time.sleep(1)
+                if self._stop_evt.is_set():
+                    break
 
-            if any(st == "FAILED" for _, st, _ in statuses):
-                overall = "FAILED"
-            elif any(st == "UNKNOWN" for _, st, _ in statuses):
-                overall = "UNKNOWN"
-            else:
-                overall = "SUCCESS"
+                self._check_ram_gate()
+                if self._ram_paused:
+                    results.append("worker: ⚠️ RAM thấp — tạm dừng nhận tác vụ")
+                    break
 
-            combined = "; ".join(per_site)
-            new_status, just_paused = STATE.mark_result(
-                acc.username, combined,
-                status=overall,
-                cooldown_min=self.config.interval_minutes)
+                if acc.status == "PAUSED":
+                    if manual:
+                        results.append(
+                            f"{acc.username}: ⏸ PAUSED — /resume @user để mở")
+                    continue
 
-            if just_paused:
+                now = datetime.now()
+                if acc.next_available and now < acc.next_available:
+                    if manual:
+                        results.append(
+                            f"{acc.username}: ⏳ còn {fmt_td(acc.next_available - now)}")
+                    continue
+
+                self.current = acc.username
+                statuses = []
+                per_site = []
+
+                # Tạo driver cho riêng tác vụ account này
                 try:
-                    self.on_notify(
-                        f"⚠️ {acc.username} đã bị PAUSED sau {acc.fail_count} lần fail liên tiếp.\n"
-                        f"nguyên nhân: {combined[:120]}\n"
-                        f"dùng /resume {acc.username} để mở lại."
-                    )
-                except Exception:
-                    log.warning("notify pause lỗi", exc_info=True)
+                    self._ensure_driver()
+                except Exception as exc:
+                    log.error("không tạo được driver cho %s: %s", acc.username, exc)
+                    results.append(f"{acc.username}: FAILED - driver: {exc}")
+                    self.current = ""
+                    continue
 
-            results.append(f"{acc.username}: {overall} — {combined}")
+                try:
+                    for site in self.config.sites:
+                        if self._stop_evt.is_set():
+                            statuses.append((site["name"], "FAILED", "stop"))
+                            break
+                        st, msg = run_account_flow(
+                            self._driver, site["url"], acc.username)
+                        statuses.append((site["name"], st, msg))
+                        per_site.append(f"{site['name']}: {st} - {msg}")
+                finally:
+                    # Đóng hoàn toàn Chrome sau khi xong account
+                    if self._driver is not None:
+                        kill_driver(self._driver)
+                        self._driver = None
+                    cleanup_stuck_chrome()
+                self.current = ""
 
-            if overall == "FAILED":
-                self._consecutive_driver_failures += 1
-                if (self._consecutive_driver_failures
-                        >= self.config.recreate_after_failures):
-                    log.warning("nhiều fail — recreate driver")
-                    kill_driver(self._driver)
-                    self._driver = None
+                if any(st == "FAILED" for _, st, _ in statuses):
+                    overall = "FAILED"
+                elif any(st == "UNKNOWN" for _, st, _ in statuses):
+                    overall = "UNKNOWN"
+                else:
+                    overall = "SUCCESS"
+
+                combined = "; ".join(per_site)
+                new_status, just_paused = STATE.mark_result(
+                    acc.username, combined,
+                    status=overall,
+                    cooldown_min=self.config.interval_minutes)
+
+                if just_paused:
                     try:
-                        self._ensure_driver()
+                        self.on_notify(
+                            f"⚠️ {acc.username} đã bị PAUSED sau {acc.fail_count} lần fail liên tiếp.\n"
+                            f"nguyên nhân: {combined[:120]}\n"
+                            f"dùng /resume {acc.username} để mở lại."
+                        )
                     except Exception:
-                        log.warning("recreate driver fail", exc_info=True)
-            elif overall == "SUCCESS":
-                self._consecutive_driver_failures = 0
+                        log.warning("notify pause lỗi", exc_info=True)
 
-            time.sleep(3)
+                results.append(f"{acc.username}: {overall} — {combined}")
 
-        self.busy = False
-        self.on_result(results, manual)
+                if overall == "FAILED":
+                    self._consecutive_driver_failures += 1
+                elif overall == "SUCCESS":
+                    self._consecutive_driver_failures = 0
+
+                time.sleep(2)
+        finally:
+            # Đảm bảo không còn Chrome sống khi rời batch
+            if self._driver is not None:
+                kill_driver(self._driver)
+                self._driver = None
+                cleanup_stuck_chrome()
+            self.busy = False
+            self.on_result(results, manual)
 
 
 # ─── MENU ──────────────────────────────────────────────────────────────────
@@ -1037,6 +1131,8 @@ def build_menu(worker: BoostWorker) -> Tuple[str, InlineKeyboardMarkup]:
     now = datetime.now()
     if worker._pause.is_set():
         status = "⏸ paused"
+    elif worker._ram_paused:
+        status = "⚠️ RAM thấp — tạm dừng"
     elif worker.busy:
         status = f"🔄 đang chạy {worker.current}" if worker.current else "🔄 đang xử lý"
     elif worker.running:
@@ -1108,7 +1204,6 @@ async def _safe_reply(update: Update, text: str, reply_markup=None):
 
 
 async def _safe_answer(q, text: Optional[str] = None, show_alert: bool = False):
-    """Answer callback 1 lần duy nhất — không gọi lại cho cùng query."""
     if getattr(q, "_answered_by_us", False):
         log.debug("_safe_answer: bỏ qua, đã answer rồi")
         return
@@ -1223,10 +1318,6 @@ async def h_pause(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @auth
 async def h_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    - /resume         → resume worker (auto mode)
-    - /resume @user   → unpause account PAUSED
-    """
     if context.args:
         lines = []
         for raw in context.args:
@@ -1252,7 +1343,8 @@ async def h_recreate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     kill_driver(w._driver)
     w._driver = None
-    await _safe_reply(update, "♻️ đã xoá driver cũ.")
+    cleanup_stuck_chrome()
+    await _safe_reply(update, "♻️ đã xoá driver cũ + dọn process.")
 
 
 @auth
@@ -1290,12 +1382,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data
     w: BoostWorker = context.bot_data["worker"]
 
-    # Case đặc biệt cần alert — PHẢI check trước silent ack
     if data == "boost" and not w.running:
         await _safe_answer(q, "worker chưa chạy", show_alert=True)
         return
 
-    # Mọi case còn lại: ack silent 1 lần
     await _safe_answer(q)
 
     if data == "refresh":
@@ -1426,7 +1516,6 @@ async def run():
         except (ValueError, OSError):
             pass
 
-    # Fix bug 5: kiểm tra STATE_FILE khả dụng trước khi load
     _init_state_file()
 
     application = Application.builder().token(CONFIG.bot_token).build()
@@ -1481,16 +1570,15 @@ async def run():
     finally:
         log.info("đang tắt...")
         worker.stop()
-        # Fix bug 3: không block event loop khi join
         await asyncio.to_thread(worker.join, 10)
         if worker.is_alive():
             log.warning("worker không thoát kịp — kill driver")
             kill_driver(worker._driver)
+            cleanup_stuck_chrome()
             await asyncio.to_thread(worker.join, 5)
             if worker.is_alive():
                 log.error("worker vẫn sống sau kill — bỏ qua")
 
-        # Fix bug 3: cho pending send_to_chat flush
         try:
             await asyncio.sleep(1.0)
         except Exception:
