@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-tiktok_boost_bot.py — v3.3 (memory-optimized)
+tiktok_boost_bot.py — v3.4 (memory-optimized + network dump)
 - Lazy Chrome: chỉ tạo driver khi có account due
 - Kill Chrome + dọn process mồ côi sau mỗi account
 - Giám sát RAM /proc/meminfo, tự pause khi RAM thấp
+- Inject JS hook fetch/XHR → dump network log về Telegram sau mỗi account
 - Telegram layer độc lập, không block event loop
 """
 
 import asyncio
 import functools
+import io
 import json
 import logging
 import os
@@ -108,7 +110,6 @@ def normalize_username(raw: str) -> str:
 
 
 def get_available_ram_mb() -> Optional[int]:
-    """Đọc MemAvailable từ /proc/meminfo (Linux). None nếu không đọc được."""
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
@@ -120,8 +121,6 @@ def get_available_ram_mb() -> Optional[int]:
 
 
 def cleanup_stuck_chrome() -> None:
-    """Diệt chromedriver/chromium mồ côi của đúng user hiện tại.
-    Chỉ gọi khi bot không giữ driver active."""
     try:
         uid = str(os.getuid())
     except Exception:
@@ -392,6 +391,94 @@ Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
 window.chrome = window.chrome || { runtime: {} };
 """
 
+NETWORK_HOOK_JS = """
+(function() {
+    try {
+        window.__fblog = [];
+        const save = (entry) => {
+            try {
+                window.__fblog.push(entry);
+                let stored = [];
+                try { stored = JSON.parse(sessionStorage.getItem('__fblog') || '[]'); } catch(e) {}
+                stored.push(entry);
+                if (stored.length > 200) stored = stored.slice(-200);
+                sessionStorage.setItem('__fblog', JSON.stringify(stored));
+            } catch(e) {}
+        };
+        const _fetch = window.fetch;
+        if (_fetch) {
+            window.fetch = async function(...args) {
+                const req = args[1] || {};
+                const entry = {
+                    t: Date.now(),
+                    url: typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '',
+                    method: req.method || 'GET',
+                    body: (typeof req.body === 'string') ? req.body.slice(0, 3000) : null,
+                    headers: req.headers ? JSON.stringify(req.headers).slice(0, 1500) : null,
+                };
+                try {
+                    const r = await _fetch.apply(this, args);
+                    entry.status = r.status;
+                    try {
+                        const clone = r.clone();
+                        const body = await clone.text();
+                        entry.resp = body.slice(0, 2000);
+                    } catch(e) {}
+                    save(entry);
+                    return r;
+                } catch(e) {
+                    entry.error = String(e);
+                    save(entry);
+                    throw e;
+                }
+            };
+        }
+        const _open = XMLHttpRequest.prototype.open;
+        const _send = XMLHttpRequest.prototype.send;
+        const _setHeader = XMLHttpRequest.prototype.setRequestHeader;
+        XMLHttpRequest.prototype.open = function(m, u) {
+            this.__m = m; this.__u = u; this.__h = {};
+            return _open.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+            try { this.__h[k] = v; } catch(e) {}
+            return _setHeader.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(b) {
+            const entry = {
+                t: Date.now(),
+                url: this.__u,
+                method: this.__m,
+                body: (typeof b === 'string') ? b.slice(0, 3000) : null,
+                headers: JSON.stringify(this.__h || {}).slice(0, 1500),
+            };
+            this.addEventListener('load', () => {
+                entry.status = this.status;
+                entry.resp = (this.responseText || '').slice(0, 2000);
+                save(entry);
+            });
+            this.addEventListener('error', () => {
+                entry.error = 'xhr_error';
+                save(entry);
+            });
+            return _send.apply(this, arguments);
+        };
+    } catch(e) {}
+})();
+"""
+
+
+def dump_network_log(driver) -> Optional[str]:
+    if not driver_alive(driver):
+        return None
+    try:
+        raw = driver.execute_script(
+            "try { return sessionStorage.getItem('__fblog') || '[]'; } catch(e) { return '[]'; }"
+        )
+        return raw
+    except Exception:
+        return None
+
 
 def create_driver(headless: bool, page_load_timeout: int,
                   script_timeout: int, implicit_wait: int):
@@ -448,9 +535,11 @@ def create_driver(headless: bool, page_load_timeout: int,
     driver.implicitly_wait(implicit_wait)
     try:
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                               {"source": NETWORK_HOOK_JS})
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
                                {"source": STEALTH_JS})
     except Exception:
-        log.warning("CDP stealth lỗi", exc_info=True)
+        log.warning("CDP inject lỗi", exc_info=True)
     log.info("driver ready")
     return driver
 
@@ -464,7 +553,6 @@ def _driver_pid(driver) -> Optional[int]:
 
 
 def kill_driver(driver) -> None:
-    """Kill chromedriver + children của chính PID đó."""
     if driver is None:
         return
     pid = _driver_pid(driver)
@@ -911,11 +999,12 @@ def run_account_flow(driver, site_url: str, username: str) -> Tuple[str, str]:
 # ─── WORKER ────────────────────────────────────────────────────────────────
 
 class BoostWorker(threading.Thread):
-    def __init__(self, config: Config, on_result, on_notify):
+    def __init__(self, config: Config, on_result, on_notify, on_dump=None):
         super().__init__(daemon=True, name="worker")
         self.config = config
         self.on_result = on_result
         self.on_notify = on_notify
+        self.on_dump = on_dump
 
         self._stop_evt = threading.Event()
         self._pause = threading.Event()
@@ -965,7 +1054,6 @@ class BoostWorker(threading.Thread):
         self.running = True
         log.info("worker start")
         try:
-            # KHÔNG tạo driver ở đây — lazy init
             while not self._stop_evt.is_set():
                 self._check_ram_gate()
 
@@ -1007,7 +1095,6 @@ class BoostWorker(threading.Thread):
             log.warning("driver chết — recreate")
             kill_driver(self._driver)
             self._driver = None
-        # dọn tiến trình mồ côi trước khi tạo mới
         cleanup_stuck_chrome()
         for attempt in range(1, 3):
             try:
@@ -1020,7 +1107,7 @@ class BoostWorker(threading.Thread):
                 self._consecutive_driver_failures = 0
                 return
             except Exception as exc:
-                log.error("driver fail lần %d: %s", attempt, exc)
+                log.error("driver fail lần %d: %r", attempt, exc)
                 time.sleep(3)
         raise RuntimeError("không tạo được driver")
 
@@ -1058,7 +1145,6 @@ class BoostWorker(threading.Thread):
                 statuses = []
                 per_site = []
 
-                # Tạo driver cho riêng tác vụ account này
                 try:
                     self._ensure_driver()
                 except Exception as exc:
@@ -1077,6 +1163,14 @@ class BoostWorker(threading.Thread):
                         statuses.append((site["name"], st, msg))
                         per_site.append(f"{site['name']}: {st} - {msg}")
                 finally:
+                    # Dump network log trước khi kill driver
+                    if self.on_dump and self._driver is not None and driver_alive(self._driver):
+                        try:
+                            dump = dump_network_log(self._driver)
+                            if dump and dump != "[]":
+                                self.on_dump(acc.username, dump)
+                        except Exception:
+                            log.warning("dump network lỗi", exc_info=True)
                     # Đóng hoàn toàn Chrome sau khi xong account
                     if self._driver is not None:
                         kill_driver(self._driver)
@@ -1116,7 +1210,6 @@ class BoostWorker(threading.Thread):
 
                 time.sleep(2)
         finally:
-            # Đảm bảo không còn Chrome sống khi rời batch
             if self._driver is not None:
                 kill_driver(self._driver)
                 self._driver = None
@@ -1537,8 +1630,29 @@ async def run():
     def on_notify(text: str):
         asyncio.run_coroutine_threadsafe(send_to_chat(application, text), loop)
 
+    async def _send_doc(filename: str, data_bytes: bytes):
+        try:
+            await application.bot.send_document(
+                chat_id=CONFIG.allowed_chat_id,
+                document=io.BytesIO(data_bytes),
+                filename=filename,
+            )
+        except Exception as exc:
+            log.error("gửi document lỗi: %s", exc)
+
+    def on_dump(username: str, raw_json: str):
+        try:
+            data_bytes = raw_json.encode("utf-8")
+        except Exception:
+            return
+        if len(data_bytes) > 4 * 1024 * 1024:
+            data_bytes = data_bytes[-2 * 1024 * 1024:]
+        safe_name = username.lstrip("@").replace("/", "_")
+        filename = f"fblog_{safe_name}_{int(time.time())}.json"
+        asyncio.run_coroutine_threadsafe(_send_doc(filename, data_bytes), loop)
+
     STATE.load()
-    worker = BoostWorker(CONFIG, on_result, on_notify)
+    worker = BoostWorker(CONFIG, on_result, on_notify, on_dump=on_dump)
 
     application.bot_data["worker"] = worker
     application.bot_data["stop_evt"] = stop_evt
