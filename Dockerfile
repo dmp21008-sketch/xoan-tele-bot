@@ -8,6 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Đảm bảo quyền thực thi và quyền ghi cho uc patch
+RUN chmod 755 /usr/bin/chromium /usr/bin/chromedriver
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
